@@ -234,6 +234,7 @@ struct RecordedCommandCounter {
   static inline uint32_t indirect_barriers = 0;
   static inline uint32_t copies = 0;
   static inline uint32_t image_copies = 0;
+  static inline std::vector<VkBuffer> copy_sources;
   static inline VertexBuffers vertex_buffers;
   static inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
   static inline PFN_vkCmdCopyBuffer copy_buffer = nullptr;
@@ -243,6 +244,7 @@ struct RecordedCommandCounter {
   RecordedCommandCounter() {
     auto &dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
     barriers = indirect_barriers = copies = image_copies = 0;
+    copy_sources.clear();
     vertex_buffers = {};
     bind_vertex_buffers = std::exchange(
         dispatcher.vkCmdBindVertexBuffers2,
@@ -265,6 +267,7 @@ struct RecordedCommandCounter {
     });
     copy_buffer = std::exchange(dispatcher.vkCmdCopyBuffer, [](auto... args) {
       ++copies;
+      copy_sources.push_back(std::get<1>(std::tie(args...)));
       copy_buffer(args...);
     });
   }
@@ -6888,6 +6891,113 @@ public:
       Require(name, "volume plane", static_cast<bool>(plane),
               "a 2D view of a pinned volume was held as another extent");
 
+      constexpr uint64_t streamed = base + 0x80000;
+      constexpr uint64_t block = 0x10000;
+      const auto streamed_texture = [&](uint32_t base_level) {
+        auto words = descriptor(0, Format::k8_8_8_8UNorm);
+        words[0] = static_cast<uint32_t>(streamed >> 8u);
+        words[1] |= 3u << 30u;
+        words[2] = 63u | (255u << 14u);
+        words[3] |= (base_level << 12u) | (8u << 16u) |
+                    (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u);
+        words[5] = 0x00700000u | (8u << 4u);
+        return words;
+      };
+      const auto streamed_extent = [&](size_t probe) {
+        const auto id = ImageHeapTestAccess::ImageOf(heap, filtered.slots[probe * 8u]);
+        return id ? textures.GetImage(id).info.extent.width : 0u;
+      };
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      write(70, streamed_texture(1));
+      write(71, streamed_texture(2));
+      Require(name, "streamed textures", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "partly mapped texture", streamed_extent(70) == 128u && streamed_extent(71) == 128u,
+              "a texture whose viewed mips are mapped was not resolved");
+      context.UnmapMemory(streamed + block, block);
+      Require(name, "shrunk textures", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "shrunk texture", streamed_extent(70) == 0u && streamed_extent(71) == 64u,
+              "unmapping a mip did not keep exactly the textures that do not view it");
+      context.MapMemory(streamed + block, 5u * block);
+      write(72, streamed_texture(1));
+      Require(name, "mapped texture", acquire(sampled), "the view was declined");
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      context.MapMemory(streamed + 2u * block, 4u * block);
+      draw();
+      Require(name, "whole streamed texture", streamed_extent(72) == 256u,
+              "a texture that got its mips back was not resolved");
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      context.UnmapMemory(streamed + block, block);
+      context.MapMemory(streamed + block, 5u * block);
+      Require(name, "twice shrunk texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "dead replacement", streamed_extent(72) == 0u,
+              "a texture lost its viewed mip before its next draw and was resolved again");
+      write(70, {});
+      write(71, {});
+      write(72, {});
+      Require(name, "released textures", acquire(sampled), "the view was declined");
+      draw();
+      auto narrow_words = streamed_texture(0);
+      narrow_words[1] = (narrow_words[1] & 0x3fffffffu) | (3u << 30u);
+      narrow_words[2] = 15u | (127u << 14u);
+      narrow_words[3] = (narrow_words[3] & ~(15u << 16u)) | (7u << 16u);
+      narrow_words[5] = 0x00700000u | (7u << 4u);
+      write(74, streamed_texture(1));
+      Require(name, "streamed texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "narrow texture", static_cast<bool>(resolve(sampled, narrow_words)),
+              "a texture of another extent was not resolved");
+      write(75, narrow_words);
+      Require(name, "textures of one address", acquire(sampled), "the view was declined");
+      draw();
+      context.UnmapMemory(streamed + 2u * block, 4u * block);
+      Require(name, "held texture", acquire(sampled), "the view was declined");
+      draw();
+      Require(name, "held streamed texture",
+              streamed_extent(74) == 0u && streamed_extent(75) == 64u &&
+                  ImageHeapTestAccess::HeldCount(heap) == 1u,
+              "a texture did not wait for another extent at its address");
+      context.UnmapMemory(streamed + block, block);
+      context.MapMemory(streamed + block, 5u * block);
+      Require(name, "remapped texture", static_cast<bool>(resolve(sampled, streamed_texture(1))),
+              "a remapped texture was not resolved");
+      for (uint32_t pass = 0; pass < 2u; ++pass) {
+        Require(name, "retried texture", acquire(sampled), "the view was declined");
+        draw();
+      }
+      Require(name, "dead held texture", filtered.slots[592] == 0u,
+              "a texture lost its viewed mip while it waited and was resolved again");
+      write(74, {});
+      write(75, {});
+      Require(name, "released held textures", acquire(sampled), "the view was declined");
+      draw();
+      auto layered_words = streamed_texture(1);
+      layered_words[1] = (layered_words[1] & 0x3fffffffu) | (3u << 30u);
+      layered_words[2] = 31u | (127u << 14u);
+      layered_words[3] = DstSel(4, 5, 6, 7) | (1u << 12u) | (7u << 16u) |
+                         (static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u) |
+                         (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) << 28u);
+      layered_words[4] = 1u;
+      layered_words[5] = 0x00700000u | (7u << 4u);
+      write(73, layered_words);
+      auto layered_root = sampled;
+      layered_root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+      Require(name, "layered view", acquire(layered_root), "the view was declined");
+      const auto &layered = *views.back();
+      draw();
+      Require(name, "layered texture",
+              static_cast<bool>(ImageHeapTestAccess::ImageOf(heap, layered.slots[584])),
+              "an array texture was not resolved");
+      context.UnmapMemory(streamed + 2u * block, block);
+      context.MapMemory(streamed + 2u * block, block);
+      Require(name, "shrunk layered texture", acquire(layered_root), "the view was declined");
+      draw();
+      Require(name, "dead layered texture", layered.slots[584] == 0u,
+              "an array texture whose second layer was unmapped was resolved again");
+      write(73, {});
+
       // A table follows its descriptor's size and keeps its elements. Growing probes the new
       // words, shrinking releases them, and a draw sees one size.
       write(table_size / 32u, descriptor(40, Format::k8_8_8_8UNorm));
@@ -7569,6 +7679,182 @@ public:
               "staged BDA updates were stale, overwritten before their read, or incompletely flushed");
     }
     DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckBdaPageTableMemory() {
+    constexpr const char *name = "BdaPageTableMemory";
+    constexpr std::array<uintptr_t, 2> bases{0x0000000207b00000ull, 0x0000000607b00000ull};
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t buffer_pages = 2;
+    constexpr uint64_t entry_size = sizeof(vk::DeviceAddress);
+    constexpr uint64_t stale_size = 64ull << 20;
+    EnsureRuntimeContext();
+    if (!m_runtime_context.sparse_buffers_enabled) {
+      std::printf("[host]    %-32s unavailable, the page table stays fully backed\n", name);
+      return;
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &cache = context.GetBufferCache();
+    auto &table = *cache.GetBdaPageTableBuffer();
+    VmaTotalStatistics statistics{};
+    vmaCalculateStatistics(m_runtime_context.allocator, &statistics);
+    Require(name, "unused table memory",
+            statistics.total.allocationSizeMax < BufferCache::BDA_PAGETABLE_SIZE,
+            "the page table took device memory for the whole guest address space");
+    {
+      Libs::Graphics::Buffer stale(m_runtime_context, scheduler, MemoryUsage::DeviceLocal, 0,
+                                   AllFlags, stale_size);
+      stale.Fill(0, stale_size, 0xa5a5a5a5u);
+      scheduler.Finish();
+    }
+
+    const auto table_offset = [](uint64_t address) {
+      return BufferCache::PageIndex(address) * entry_size;
+    };
+    constexpr uint64_t range_entries = buffer_pages + 2;
+    constexpr uint64_t unused_address = 0x0000000a07b00000ull;
+    auto readback = CreateHostBuffer(name, (bases.size() * (range_entries + 1) + 1) * entry_size,
+                                    vk::BufferUsageFlagBits::eTransferDst, {});
+    std::vector<uint64_t> expected;
+    const auto copy_entries = [&](uint64_t first_address, uint64_t entries) {
+      const vk::BufferCopy copy{table_offset(first_address), expected.size() * entry_size,
+                                entries * entry_size};
+      scheduler.Current().Handle().copyBuffer(table.Handle(), readback.buffer, 1, &copy);
+    };
+    for (const auto base : bases) {
+      copy_entries(base, 1);
+      expected.push_back(0);
+      const auto tick = scheduler.CurrentTick();
+      const auto address =
+          cache.GetBuffer(cache.FindBuffer(base, buffer_pages * page)).BufferDeviceAddress();
+      (void)cache.FindBuffer(base + 8 * page, buffer_pages * page);
+      Require(name, "current tick", scheduler.CurrentTick() == tick,
+              "a registration submitted the command buffer that a draw was being prepared for");
+      copy_entries(base - page, range_entries);
+      expected.insert(expected.end(), {0, address, address + page, 0});
+    }
+    copy_entries(unused_address, 1);
+    expected.push_back(0);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    const auto words = ReadBuffer(name, readback, expected.size() * 2);
+    for (size_t index = 0; index < expected.size(); ++index) {
+      const auto actual = uint64_t{words[index * 2]} | (uint64_t{words[index * 2 + 1]} << 32);
+      Require(name, "table contents", actual == expected[index],
+              "a registered page was lost or an unregistered page was not zero");
+    }
+    DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckStagingRingUploadCopies(const char *name, uint64_t ring_size,
+                                    std::initializer_list<uint64_t> rewritten_pages) {
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t page_words = page / sizeof(u32);
+    constexpr uint64_t tracker_words = TRACKER_PAGE_SIZE / sizeof(u32);
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 3 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 3 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+    for (uint64_t index = 0; index < 3 * page_words; ++index) {
+      words[index] = static_cast<u32>(index * 0x9e3779b9u + 1u);
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    BufferCacheTestAccess::SetUnusedStagingBufferSize(cache, ring_size);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, 3 * page);
+    const auto low = cache.FindBuffer(base, page);
+    const auto high = cache.FindBuffer(base + 2 * page, page);
+    const auto upload = [&](uint64_t dirty_bytes) {
+      {
+        const RecordedCommandCounter counter;
+        const auto staged =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::BufferUploadBytes);
+        context.PrepareBda();
+        const auto ring =
+            static_cast<VkBuffer>(cache.GetUtilityBuffer(MemoryUsage::Upload).Handle());
+        Require(name, "staging ring",
+                !RecordedCommandCounter::copy_sources.empty() &&
+                    std::ranges::all_of(RecordedCommandCounter::copy_sources,
+                                        [&](VkBuffer source) { return source == ring; }),
+                "uploads larger than the staging ring were not copied from the ring");
+        Require(name, "staged bytes",
+                Common::DebugCounters::Get(Common::DebugCounters::Counter::BufferUploadBytes) ==
+                    staged + dirty_bytes,
+                "batches staged a dirty byte more than once or skipped one");
+      }
+      Require(name, "uploaded",
+              !cache.IsRegionCpuModified(base, page) &&
+                  !cache.IsRegionCpuModified(base + 2 * page, page),
+              "BDA synchronization left dirty bytes of the two buffers");
+    };
+    Common::DebugCounters::SetEnabled(true);
+    upload(2 * page);
+    for (const auto index : rewritten_pages) {
+      cache.InvalidateMemory(base + index * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+      for (uint64_t word = index * tracker_words; word < (index + 1) * tracker_words; ++word) {
+        words[word] = ~words[word];
+      }
+    }
+    if (rewritten_pages.size() != 0) {
+      upload(rewritten_pages.size() * TRACKER_PAGE_SIZE);
+    }
+    Common::DebugCounters::SetEnabled(false);
+    auto readback = CreateHostBuffer(name, 2 * page, vk::BufferUsageFlagBits::eTransferDst, {});
+    const vk::BufferCopy low_copy{cache.GetBuffer(low).Offset(base), 0, page};
+    const vk::BufferCopy high_copy{cache.GetBuffer(high).Offset(base + 2 * page), page, page};
+    scheduler.Current().Handle().copyBuffer(cache.GetBuffer(low).Handle(), readback.buffer, 1,
+                                            &low_copy);
+    scheduler.Current().Handle().copyBuffer(cache.GetBuffer(high).Handle(), readback.buffer, 1,
+                                            &high_copy);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    std::vector<u32> expected(words, words + page_words);
+    expected.insert(expected.end(), words + 2 * page_words, words + 3 * page_words);
+    Require(name, "GPU contents", ReadBuffer(name, readback, 2 * page_words) == expected,
+            "bytes staged through the wrapping ring were stale or overwritten before their copy");
+    context.UnmapMemory(base, 3 * page);
+    scheduler.Finish();
+    DestroyBuffer(&readback);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 3 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0,
+            "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -16609,6 +16895,229 @@ public:
   }
 
 
+  void CheckPartlyMappedTexture() {
+    constexpr const char *name = "PartlyMappedTexture";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t block = 0x10000;
+    constexpr uint64_t size = 22 * block;
+    uint32_t width = 512;
+    uint32_t height = 512;
+    uint32_t levels = 10;
+    constexpr std::array<uint64_t, 4> mip_end{size, 6 * block, 2 * block, block};
+    constexpr std::array<uint64_t, 2> two_mip_end{20 * block, 4 * block};
+    constexpr std::array<uint32_t, 4> guest{0x10101010u, 0x21212121u, 0x32323232u, 0x43434343u};
+    constexpr std::array<uint32_t, 4> gpu{0x600d0001u, 0x600d0002u, 0x600d0003u, 0x600d0004u};
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size, block, 0,
+                &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10,
+                                                               direct_offset, block) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    for (size_t mip = 0; mip < mip_end.size(); ++mip) {
+      const auto begin = mip + 1 < mip_end.size() ? mip_end[mip + 1] : 0;
+      std::fill_n(reinterpret_cast<uint32_t *>(base + begin),
+                  (mip_end[mip] - begin) / sizeof(uint32_t), guest[mip]);
+    }
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      context.InitializeGpu(nullptr);
+      scheduler.Begin(registers, user_config, shaders);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      enum class Use { Sampled, Heap, Storage };
+      const auto resolve = [&](uint32_t base_level, Use use = Use::Sampled) {
+        ShaderRecompiler::IR::DescriptorValue value{};
+        value.dword_count = 8;
+        value.dwords = {static_cast<uint32_t>(base >> 8u),
+                        (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 20u) |
+                            (((width - 1u) & 3u) << 30u),
+                        ((width - 1u) >> 2u) | ((height - 1u) << 14u),
+                        0x90900000u | DstSel(4, 4, 4, 4) | (base_level << 12u) |
+                            ((levels - 1u) << 16u),
+                        0, 0x00700000u | ((levels - 1u) << 4u), 0, 0};
+        ShaderRecompiler::IR::ImageResource resource{};
+        resource.resource_class = use == Use::Storage
+            ? ShaderRecompiler::IR::ImageResourceClass::Storage
+            : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        resource.numeric_class = Prospero::TextureNumericClass::Uint;
+        resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        resource.read = use != Use::Storage;
+        resource.written = use == Use::Storage;
+        resource.heap = use == Use::Heap;
+        auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        if (binding.image_id) {
+          (void)cache.FindTexture(binding.image_id, binding.desc);
+        }
+        return binding;
+      };
+      const auto views = [&](const TextureBinding &binding, uint32_t first_mip, uint32_t level) {
+        return binding.image_id &&
+               cache.GetImage(binding.image_id).info.extent ==
+                   vk::Extent3D{width >> first_mip, height >> first_mip, 1} &&
+               cache.GetImage(binding.image_id).info.resources.levels == levels - first_mip &&
+               binding.desc.view_info.base_level == level;
+      };
+      const auto texel = [&](const TextureBinding &binding, uint32_t level) {
+        return ReadCachedTexel(name, context, binding.image_id, {}, {1, 1, 1}, 0, level)[0];
+      };
+      const auto clear_level = [&](ImageId id, uint32_t level, uint32_t value) {
+        auto &image = cache.GetImage(id);
+        image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+                      scheduler.Current().Handle());
+        vk::ClearColorValue clear{};
+        clear.uint32.fill(value);
+        const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, level, 1, 0, 1};
+        scheduler.Current().Handle().clearColorImage(
+            image.backing.image, vk::ImageLayout::eTransferDstOptimal, &clear, 1, &range);
+      };
+      const auto write = [&](const TextureBinding &binding, uint32_t level, uint32_t value) {
+        clear_level(binding.image_id, level, value);
+        cache.MarkGpuWritten(binding.image_id);
+      };
+
+      context.MapMemory(base, mip_end[2]);
+      const auto third = resolve(2);
+      Require(name, "mapped mips", views(third, 2, 0),
+              "a texture whose first two mips are unmapped got an image with those mips");
+      Require(name, "mapped mip contents",
+              texel(third, 0) == guest[2] && texel(third, 1) == guest[3],
+              "an image without its unmapped mips holds wrong texels");
+      const auto fourth = resolve(3);
+      Require(name, "one image per chain", fourth.image_id == third.image_id && views(fourth, 2, 1),
+              "views of one partly mapped texture got different images");
+      Require(name, "image heap view", resolve(2, Use::Heap).image_id == third.image_id,
+              "an image heap lost a texture whose viewed mips are mapped");
+      const auto whole = resolve(1);
+      Require(name, "unmapped view", views(whole, 0, 1),
+              "a view of an unmapped mip did not keep the whole chain");
+      registers.SetColorBase(0, {.addr = base});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
+                                 .channel_type = Prospero::ChannelType::kUInt,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = height - 1, .width = width - 1,
+                                    .num_mip_levels = levels - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kStandard64KB,
+                                    .dimension = 1});
+      registers.SetColorView(0, {.current_mip_level = 2});
+      registers.SetRenderTargetMask(0x0f);
+      RenderColorInfo target{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      (void)cache.FindRenderTarget(target.image_id, target.desc);
+      clear_level(target.image_id, 0, gpu[2]);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "draw to the mapped mips",
+              target.image_id == third.image_id && texel(resolve(1), 2) == gpu[2],
+              "the whole chain missed a draw to the mapped mips");
+      write(resolve(1), 2, gpu[0]);
+      Require(name, "write to the whole chain", texel(resolve(2), 0) == gpu[0],
+              "the mapped mips missed a GPU write to the whole chain");
+      write(resolve(2, Use::Storage), 0, gpu[1]);
+      Require(name, "write to the mapped mips", texel(resolve(1), 2) == gpu[1],
+              "the whole chain missed a GPU write to the mapped mips");
+      Require(name, "storage image of the mapped mips", views(resolve(2, Use::Storage), 2, 0),
+              "a storage view of the mapped mips got a level of the whole chain");
+      TextureCacheTestAccess::DeleteImage(cache, resolve(1).image_id);
+      (void)resolve(2);
+      const auto storage = resolve(1, Use::Storage);
+      Require(name, "storage image of the whole chain",
+              views(storage, 0, 1) && texel(storage, 2) == gpu[1] && texel(storage, 3) == guest[3],
+              "a storage view of the whole chain holds wrong texels");
+      const auto lower = resolve(2);
+      (void)resolve(1);
+      auto &heap_refs = cache.GetImage(lower.image_id).heap_refs;
+      heap_refs.fetch_add(1u);
+      context.MapMemory(base, mip_end[1]);
+      const auto second = resolve(1, Use::Heap);
+      Require(name, "grown heap texture", views(second, 1, 0),
+              "an image heap refused a texture that gained a mip");
+      heap_refs.fetch_sub(1u);
+      Require(name, "grown texture contents",
+              texel(second, 0) == guest[1] && texel(second, 1) == gpu[1],
+              "a texture that gained a mip holds wrong texels");
+
+      const auto second_storage = resolve(2, Use::Storage);
+      Require(name, "storage view",
+              second_storage.image_id == second.image_id && views(second_storage, 1, 1),
+              "a storage view of a partly mapped texture got another image or level");
+      Require(name, "one written image", !cache.GetImage(lower.image_id).registered,
+              "a GPU write left an older image of the same mips");
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      Require(name, "color target",
+              target.image_id == second.image_id && target.guest_mip_level == 1 &&
+                  target.desc.view_info.base_level == 1,
+              "a color target in a partly mapped texture got another image");
+      const auto feedback = resolve(0);
+      Require(name, "bound color target",
+              views(feedback, 0, 0) && cache.GetImage(target.image_id).registered,
+              "a texture of the same mips replaced the color target of its draw");
+      (void)cache.FindRenderTarget(target.image_id, target.desc);
+      clear_level(target.image_id, 1, gpu[2]);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      Require(name, "write by a color target", texel(resolve(0), 2) == gpu[2],
+              "a texture missed the GPU write of the draw that created it");
+
+      write(resolve(2, Use::Storage), 1, gpu[3]);
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.MapMemory(base, mip_end[0]);
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+      Require(name, "grown color target", target.guest_mip_level == 2,
+              "a color target kept the image of a texture that gained a mip");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      const auto first = resolve(0);
+      Require(name, "whole texture", views(first, 0, 0), "a mapped texture lost a mip");
+      Require(name, "GPU contents",
+              texel(first, 0) == guest[0] && texel(first, 1) == guest[1] &&
+                  texel(first, 2) == gpu[3],
+              "a texture that gained a mip lost the texels the GPU wrote to a lower one");
+      Require(name, "mapped view", resolve(2).image_id == first.image_id,
+              "a view of a mapped texture got another image");
+      context.UnmapMemory(base + mip_end[2], size - mip_end[2]);
+      Require(name, "shrunk texture", views(resolve(2), 2, 0),
+              "a texture that lost its first mips kept them in its image");
+      context.UnmapMemory(base, mip_end[2]);
+
+      levels = 2;
+      context.MapMemory(base, two_mip_end[1]);
+      const auto last = resolve(1);
+      Require(name, "one mapped mip", views(last, 1, 0),
+              "a texture with one mapped mip got an image with both mips");
+      write(last, 0, gpu[0]);
+      const auto both = resolve(0);
+      Require(name, "both mips", views(both, 0, 0) && texel(both, 1) == gpu[0],
+              "a texture with two mips missed a GPU write to its mapped mip");
+      const auto shared = resolve(1);
+      Require(name, "mapped mip of both",
+              shared.image_id == both.image_id && shared.desc.view_info.base_level == 1,
+              "the mapped mip of a texture got a second image");
+      context.UnmapMemory(base, two_mip_end[0]);
+
+      width = 257;
+      height = 256;
+      levels = 9;
+      context.MapMemory(base, 4 * block);
+      Require(name, "later mip chain", views(resolve(3, Use::Heap), 3, 0),
+              "a texture whose second mip is laid out differently lost its mapped lower mips");
+      context.UnmapMemory(base, 4 * block);
+      scheduler.Finish();
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, size) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, size) == 0,
+            "texture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckCubeFaceStorage() {
     constexpr const char *name = "CubeFaceStorage";
     constexpr uintptr_t base = 0x0000000204700000ull;
@@ -16752,6 +17261,34 @@ public:
                       cache.FindTexture(binding.image_id, binding.desc) != nullptr,
                   std::string(storage ? "storage" : "sampled") + " view of face " +
                       std::to_string(face) + " did not select the packed array layer");
+        }
+      }
+      auto single_slice = packed_face;
+      single_slice.dwords[3] ^= (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) ^
+                                 static_cast<uint32_t>(Prospero::ImageType::kColor2D)) << 28u;
+      auto slice_resource = face_resource;
+      for (bool storage : {false, true}) {
+        slice_resource.resource_class = storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                                                : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        slice_resource.read = !storage;
+        slice_resource.written = storage;
+        for (const auto dimension : {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+                                     ShaderRecompiler::Decoder::ImageDimension::Dim2DArray}) {
+          if (storage && dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray) {
+            continue;
+          }
+          slice_resource.dimension = dimension;
+          for (const uint32_t base_array : {0u, 3u}) {
+            single_slice.dwords[4] = base_array << 16u;
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, slice_resource, single_slice);
+            Require(name, "single-slice view", binding.image_id == owner.image_id &&
+                        binding.desc.view_info.base_layer == 0 &&
+                        binding.desc.view_info.layer_count == 1 &&
+                        cache.FindTexture(binding.image_id, binding.desc) != nullptr,
+                    std::string(storage ? "storage" : "sampled") + " view of a 2D T# with BASE_ARRAY " +
+                        std::to_string(base_array) + " did not select its only slice");
+          }
         }
       }
 
@@ -24921,6 +25458,7 @@ public:
 #include "RayQueryTraversalGpuTests.inc"
 
 private:
+  bool m_sparse_buffers_supported = false;
   bool m_rasterization_supported = true;
   u32   m_skipped_cases          = 0;
 
@@ -24947,6 +25485,7 @@ private:
     m_runtime_context.physical_device_memory_properties = m_memory_properties;
     m_runtime_context.queue_family = m_queue_family;
     m_runtime_context.queue = m_queue;
+    m_runtime_context.sparse_buffers_enabled = m_sparse_buffers_supported;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
     m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
@@ -25298,6 +25837,13 @@ private:
     device_features.multiDrawIndirect = m_rasterization_supported;
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
+    m_sparse_buffers_supported =
+        available_features.sparseBinding && available_features.sparseResidencyBuffer &&
+        m_physical_device.getProperties().sparseProperties.residencyNonResidentStrict &&
+        (m_physical_device.getQueueFamilyProperties()[m_queue_family].queueFlags &
+         vk::QueueFlagBits::eSparseBinding);
+    device_features.sparseBinding = m_sparse_buffers_supported;
+    device_features.sparseResidencyBuffer = m_sparse_buffers_supported;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -51664,7 +52210,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
           "a store with another header was reused instead of started over");
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
-  const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9, {{10, 11}, {12, 13}}};
   {
     RenderContext context(vulkan.RuntimeContext(), store);
     auto &cache = context.GetPipelineCache();
@@ -51681,7 +52227,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     RenderContext context(vulkan.RuntimeContext(), store);
     const auto &layouts = PipelineCacheTestAccess::TessLayouts(context.GetPipelineCache());
     Require(name, "tessellation layout",
-            layouts.contains(1) && std::memcmp(&layouts.at(1), &layout, sizeof(layout)) == 0,
+            layouts.contains(1) && layouts.at(1) == layout,
             "a restart did not load the stored tessellation layout");
     Require(name, "drain at exit", layouts.contains(2),
             "a record still queued when the cache was destroyed was dropped");
@@ -51945,6 +52491,7 @@ void CheckPs5GameExampleImageClearRuntimeShape() {
 struct TessellationStage {
   // Immediate byte addresses of the lowered accesses, per attribute kind.
   std::map<ShaderRecompiler::IR::TessellationAttribute, std::set<u32>> addresses;
+  std::set<u32> control_input_offsets;
   std::string assembly;
 };
 
@@ -51967,6 +52514,16 @@ TessellationStage CompileTessellationStage(const char *name, const std::vector<u
           inst.Arg(1).IsImmediate()) {
         result.addresses[static_cast<IR::TessellationAttribute>(inst.Arg(0).U32())].insert(
             inst.Arg(1).U32());
+      }
+      if (inst.GetOpcode() == IR::ValueOpcode::GetTessellationAttribute &&
+          inst.Arg(0).U32() == static_cast<u32>(IR::TessellationAttribute::ControlInput) &&
+          !inst.Arg(1).IsImmediate()) {
+        const auto *address = inst.Arg(1).Resolve().TryInstruction();
+        if (address != nullptr && address->GetOpcode() == IR::ValueOpcode::IAdd32 &&
+            (address->Arg(0).IsImmediate() || address->Arg(1).IsImmediate())) {
+          result.control_input_offsets.insert(
+              address->Arg(address->Arg(1).IsImmediate() ? 1 : 0).U32());
+        }
       }
     }
   }
@@ -52003,9 +52560,125 @@ bool HasPatchInterface(const std::string &assembly, const std::string &storage, 
              std::string::npos;
 }
 
+struct MergedHull {
+  std::vector<u32> code;
+  size_t prologue_words = 0;
+};
+
+MergedHull MergedHullProgram(const std::vector<u32> &local, const std::vector<u32> &control,
+                             const std::vector<u32> &prologue = {}) {
+  constexpr u32 ExecAll = 0xbefe04c1u;
+  constexpr u32 HandoffWords = 2;
+  constexpr u32 LaneIndexWords = 4;
+  MergedHull merged{{ExecAll}};
+  auto &code = merged.code;
+  code.insert(code.end(), control.begin(), control.begin() + LaneIndexWords);
+  code.insert(code.end(), prologue.begin(), prologue.end());
+  AppendSMovLiteral(&code, 100, 0x4e6f7265u);
+  code.insert(code.end(), {0x9380ff03u, 0x00080000u, EncodeVopc(0xd4, 0, 0)});
+  merged.prologue_words = code.size();
+  code.push_back(0);
+  code.insert(code.end(), local.begin(), local.end() - HandoffWords);
+  code[merged.prologue_words] =
+      EncodeSopp(0x08, static_cast<u32>(code.size() - merged.prologue_words - 1));
+  code.push_back(ExecAll);
+  code.insert(code.end(), control.begin() + LaneIndexWords, control.end());
+  return merged;
+}
+
+std::array<std::vector<u32>, 2> PrepareMergedHullHalves(const std::vector<u32> &merged,
+                                                        const std::vector<u32> &evaluation,
+                                                        const std::vector<u32> &stale_back,
+                                                        u32 control_points, u32 tf_param) {
+  static ShaderUserData user_data{};
+  for (const auto &[code, type] : {std::pair{&merged, Prospero::ShaderBinaryType::kHs},
+                                   std::pair{&evaluation, Prospero::ShaderBinaryType::kGs},
+                                   std::pair{&stale_back, Prospero::ShaderBinaryType::kHsBack}}) {
+    if (!code->empty()) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = type, .user_data = &user_data,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+  }
+  HW::VertexShaderInfo regs{};
+  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(merged.data());
+  regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(stale_back.data());
+  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
+  HW::Context context;
+  context.SetLsHsConfig((control_points << 14u) | (control_points << 8u) | 1u);
+  context.SetTfParam(tf_param);
+  context.SetShaderStages(0x0200210du);
+  std::array<ShaderVertexInputInfo, 3> info;
+  const auto params = PrepareTessellationPrograms(regs, context, info);
+  return {std::vector<u32>(params[0].code.begin(), params[0].code.end()),
+          std::vector<u32>(params[1].code.begin(), params[1].code.end())};
+}
+
+enum class TessellationCarry {
+  None,
+  Plain,
+  Predicated,
+  Clobbered,
+  Overwritten,
+  PrologueWritten,
+  ScalarRead,
+  ScalarWritten,
+  BranchRead,
+  VccZeroRead,
+  Uncarried,
+  UnequalPoints,
+  PrologueRead,
+  PrologueNeighborRead,
+  PrologueRelativeRead,
+  WrappedOffset,
+  WideRead,
+  RelativeRead,
+  FusedStore
+};
+
 void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u32 domain = 1,
-                              u32 output_topology = 2, u32 partitioning = 2) {
+                              u32 output_topology = 2, u32 partitioning = 2, bool merged = false,
+                              TessellationCarry mode = TessellationCarry::None) {
   using namespace ShaderRecompiler;
+  constexpr u32 SavedMask = 40;
+  constexpr u32 ClobberVgpr = 1;
+  constexpr u32 VccCode = 106;
+  constexpr u32 VccHighCode = VccCode + 1;
+  constexpr u32 ExecCode = 126;
+  const bool unequal = mode == TessellationCarry::UnequalPoints;
+  const bool carry = mode == TessellationCarry::Plain || mode == TessellationCarry::Predicated ||
+                     mode == TessellationCarry::Clobbered ||
+                     mode == TessellationCarry::Overwritten ||
+                     mode == TessellationCarry::PrologueWritten ||
+                     mode == TessellationCarry::PrologueRead ||
+                     mode == TessellationCarry::PrologueNeighborRead ||
+                     mode == TessellationCarry::PrologueRelativeRead ||
+                     mode == TessellationCarry::FusedStore || unequal;
+  const bool carried = mode == TessellationCarry::Plain ||
+                       mode == TessellationCarry::PrologueNeighborRead || unequal;
+  const bool scalar = mode == TessellationCarry::ScalarRead ||
+                      mode == TessellationCarry::ScalarWritten ||
+                      mode == TessellationCarry::BranchRead ||
+                      mode == TessellationCarry::VccZeroRead;
+  const bool refused = mode == TessellationCarry::ScalarRead ||
+                       mode == TessellationCarry::BranchRead ||
+                       mode == TessellationCarry::VccZeroRead ||
+                       mode == TessellationCarry::Uncarried ||
+                       mode == TessellationCarry::WideRead ||
+                       mode == TessellationCarry::RelativeRead || unequal;
+  constexpr u32 CarriedVgpr = 12;
+  constexpr u32 CarriedOffset = 8;
+  constexpr u32 CarriedValue = 0x3f800000u;
+  constexpr u32 VccZeroSource = 251;
+  const u32 LocalScalar = mode == TessellationCarry::VccZeroRead ? VccHighCode : 100;
+  constexpr u32 ScalarCopy = 40;
+  constexpr u32 SkipWrite = 1;
+  constexpr u32 M0Code = 124;
+  constexpr u32 ScratchVgpr = 22;
+  constexpr u32 MovRelS = 0x43;
+  constexpr u32 WordBeforeRecord = 0xfffffffcu;
+  u32 read_index = 0;
+  u32 read_operand = 0;
   const bool quad = domain == 2;
   const u32 control_points = quad ? 4 : 3;
   const bool multiplied_stride = hs_stride == 112;
@@ -52020,6 +52693,41 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   local.push_back(ls_stride);
   local.push_back(EncodeDs0(0x0e, (3u << 8u) | 1u));
   local.push_back(EncodeDs1Ex(0, 5, 2, local_address));
+  if (carry) {
+    const auto store_carried = [&] {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, CarriedVgpr, local_address));
+    };
+    AppendVMovLiteral(&local, CarriedVgpr, CarriedValue);
+    local.push_back(EncodeSop1(0x24, SavedMask, VccCode));
+    if (mode == TessellationCarry::Predicated) {
+      store_carried();
+    }
+    local.push_back(EncodeSop1(0x04, ExecCode, SavedMask));
+    if (mode != TessellationCarry::Predicated) {
+      store_carried();
+    }
+    if (mode == TessellationCarry::Clobbered) {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, ClobberVgpr, local_address));
+    }
+    if (mode == TessellationCarry::Overwritten) {
+      AppendVMovLiteral(&local, CarriedVgpr, ~CarriedValue);
+    }
+  }
+  if (mode == TessellationCarry::Uncarried || mode == TessellationCarry::WrappedOffset ||
+      mode == TessellationCarry::WideRead || mode == TessellationCarry::RelativeRead) {
+    AppendVMovLiteral(&local, CarriedVgpr, CarriedValue);
+  }
+  if (mode == TessellationCarry::WrappedOffset) {
+    local.push_back(EncodeVop2(0x25, ScratchVgpr, 255u, local_address));
+    local.push_back(WordBeforeRecord);
+    local.push_back(EncodeDs0(0x0d, 0));
+    local.push_back(EncodeDs1Ex(0, 0, CarriedVgpr, ScratchVgpr));
+  }
+  if (scalar) {
+    AppendSMovLiteral(&local, LocalScalar, CarriedValue);
+  }
   local.push_back(EncodeSop1(0x20, 0, 6));
   local.push_back(0xffffffffu); // Shader footer is not executable after LS handoff.
 
@@ -52069,6 +52777,33 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   // Keep the control-point-dependent value and the last written dword live.
   control.push_back(EncodeMubuf0(0x1c, hs_stride - 8));
   control.push_back(EncodeMubuf1(0, 2, output_address, 2));
+  if (mode == TessellationCarry::WideRead || mode == TessellationCarry::RelativeRead) {
+    const bool relative = mode == TessellationCarry::RelativeRead;
+    if (relative) {
+      control.push_back(EncodeSMovB32(M0Code, InlineU32(1)));
+    }
+    read_index = static_cast<u32>(control.size());
+    read_operand = Vgpr(CarriedVgpr);
+    control.push_back(EncodeVop1(relative ? MovRelS : 0x0f, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
+  }
+  if (carried || mode == TessellationCarry::Uncarried) {
+    read_index = static_cast<u32>(control.size());
+    read_operand = Vgpr(CarriedVgpr);
+    control.push_back(EncodeMubuf0(0x1c, hs_stride - 4));
+    control.push_back(EncodeMubuf1(CarriedVgpr, 2, output_address, 2));
+  }
+  if (scalar) {
+    if (mode == TessellationCarry::BranchRead) {
+      control.push_back(EncodeSopp(0x05, SkipWrite));
+    }
+    if (mode == TessellationCarry::ScalarWritten || mode == TessellationCarry::BranchRead) {
+      control.push_back(EncodeSMovB32(LocalScalar, InlineU32(0)));
+    }
+    read_index = static_cast<u32>(control.size());
+    read_operand = LocalScalar;
+    control.push_back(EncodeVop1(
+        0x01, ScalarCopy, mode == TessellationCarry::VccZeroRead ? VccZeroSource : LocalScalar));
+  }
   // The game reuses previously written data VGPRs for CP0-only ring addresses.
   AppendVMovLiteral(&control, 4, 0x42280000u);
   AppendVMovLiteral(&control, 5, 0x422c0000u);
@@ -52104,11 +52839,65 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   evaluation.push_back(EncodeExp1(5, 6, 10, 12));
   AppendEnd(&evaluation);
 
+  std::optional<LocalRegisterRead> local_read;
+  if (merged) {
+    std::vector<u32> prologue;
+    if (mode == TessellationCarry::PrologueWritten) {
+      AppendVMovLiteral(&prologue, CarriedVgpr, ~CarriedValue);
+    }
+    if (mode == TessellationCarry::PrologueRead) {
+      prologue.push_back(EncodeVop1(0x01, ScratchVgpr, Vgpr(CarriedVgpr)));
+    }
+    if (mode == TessellationCarry::PrologueNeighborRead) {
+      prologue.push_back(EncodeVop1(0x01, ScratchVgpr, Vgpr(CarriedVgpr - 1)));
+    }
+    if (mode == TessellationCarry::PrologueRelativeRead) {
+      prologue.push_back(EncodeSMovB32(M0Code, InlineU32(4)));
+      prologue.push_back(EncodeVop1(MovRelS, ScratchVgpr, Vgpr(CarriedVgpr - 4)));
+    }
+    const auto program = MergedHullProgram(local, control, prologue);
+    if (refused) {
+      local_read = LocalRegisterRead{
+          read_operand,
+          static_cast<u32>(sizeof(u32) * (program.code.size() - (control.size() - read_index)))};
+    }
+    const auto halves = PrepareMergedHullHalves(
+        program.code, evaluation, quad ? control : std::vector<u32>{}, control_points,
+        domain | (partitioning << 2u) | (output_topology << 5u));
+    Require(name, "merged prologue in both halves",
+            std::ranges::all_of(halves,
+                                [&](const std::vector<u32> &half) {
+                                  return half.size() > program.prologue_words &&
+                                         std::equal(program.code.begin(),
+                                                    program.code.begin() +
+                                                        static_cast<std::ptrdiff_t>(
+                                                            program.prologue_words),
+                                                    half.begin());
+                                }),
+            "a half of the merged LS+HS program lost the prologue that both parts run after");
+    local = halves[0];
+    control = halves[1];
+  }
+
   ShaderTessellationInputInfo tess{.input_control_points = control_points,
-                                  .output_control_points = control_points,
+                                  .output_control_points = control_points + (unequal ? 1u : 0u),
                                   .domain = domain,
                                   .partitioning = partitioning,
                                   .output_topology = output_topology};
+  auto layout = tess;
+  if (carried) {
+    layout.carried = {{CarriedVgpr, CarriedOffset}};
+  }
+  Require(name, "LS register read", FindLocalRegisterRead(local, control, layout) == local_read,
+          "the HS part may read only LS registers it writes first or its entry carries");
+  if (refused) {
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+    ExpectFatal(name, [&] { AnalyzeTessellationPrograms(local, control, tess); });
+#else
+    std::printf("[host]    %-32s ok\n", name);
+#endif
+    return;
+  }
   AnalyzeTessellationPrograms(local, control, tess);
   Require(name, "decoded interface",
           tess.ls_stride == ls_stride && tess.hs_stride == hs_stride,
@@ -52121,8 +52910,18 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   auto ls = CompileTessellationStage(name, local, ShaderType::Local, tess);
   auto hs = CompileTessellationStage(name, control, ShaderType::TessellationControl, tess);
   auto ds = CompileTessellationStage(name, evaluation, ShaderType::TessellationEvaluation, tess);
-  Require(name, "separate DS offsets", ls.addresses[Attribute::LocalOutput] == std::set<u32>{4, 12},
+  Require(name, "separate DS offsets",
+          ls.addresses[Attribute::LocalOutput] ==
+              (carry ? std::set<u32>{4, CarriedOffset, 12} : std::set<u32>{4, 12}),
           "DS_WRITE2 must preserve both independently encoded offsets");
+  Require(name, "merged LS register carry",
+          tess.carried ==
+              (carried ? std::vector<ShaderTessellationCarry>{{CarriedVgpr, CarriedOffset}}
+                       : std::vector<ShaderTessellationCarry>{}),
+          "only an LS register stored to its own control point is carried into the HS");
+  Require(name, "carried control input",
+          hs.control_input_offsets.contains(CarriedOffset) == carried,
+          "the HS must read a carried LS register from its own control point");
   Require(name, "offchip component addressing",
           ds.addresses[Attribute::EvaluationInput] == std::set<u32>{28, 2 * hs_stride + 28},
           "TES control point and component offsets must survive lowering");
@@ -52441,6 +53240,44 @@ void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationCounterclockwiseQuads", 36, 128, 2, 3);
   CheckTessellationProgram("TessellationFractionalEvenQuads", 36, 128, 2, 2, 3);
   CheckTessellationProgram("TessellationMaskedControlPoint", 32, 256, 2);
+  CheckTessellationProgram("TessellationFusedStore", 124, 128, 1, 2, 2, false,
+                           TessellationCarry::FusedStore);
+  CheckTessellationProgram("TessellationMergedHull", 124, 128, 1, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullQuads", 36, 128, 2, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Plain);
+  CheckTessellationProgram("TessellationMergedHullPredicatedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Predicated);
+  CheckTessellationProgram("TessellationMergedHullClobberedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Clobbered);
+  CheckTessellationProgram("TessellationMergedHullOverwrittenCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Overwritten);
+  CheckTessellationProgram("TessellationMergedHullPrologueWrittenCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueWritten);
+  CheckTessellationProgram("TessellationMergedHullScalarRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::ScalarRead);
+  CheckTessellationProgram("TessellationMergedHullScalarWritten", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::ScalarWritten);
+  CheckTessellationProgram("TessellationMergedHullBranchRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::BranchRead);
+  CheckTessellationProgram("TessellationMergedHullVccZeroRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::VccZeroRead);
+  CheckTessellationProgram("TessellationMergedHullUncarried", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Uncarried);
+  CheckTessellationProgram("TessellationMergedHullPrologueRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueRead);
+  CheckTessellationProgram("TessellationMergedHullPrologueNeighborRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueNeighborRead);
+  CheckTessellationProgram("TessellationMergedHullPrologueRelativeRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::PrologueRelativeRead);
+  CheckTessellationProgram("TessellationMergedHullWrappedOffset", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::WrappedOffset);
+  CheckTessellationProgram("TessellationMergedHullWideRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::WideRead);
+  CheckTessellationProgram("TessellationMergedHullRelativeRead", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::RelativeRead);
+  CheckTessellationProgram("TessellationMergedHullUnequalPoints", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::UnequalPoints);
   CheckTessellationPatchConstants();
   CheckTessellationSingleControlPoint();
 }
@@ -59593,7 +60430,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
+    vulkan.CheckBdaPageTableMemory();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", 4096, {});
+    vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", 6144, {0, 2, 8, 9, 11});
+    vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", 6144, {0, 1});
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
     return 0;
@@ -59606,6 +60447,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--partly-mapped-texture-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckPartlyMappedTexture();
+    vulkan.CheckResidentImageHeap();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
@@ -59869,7 +60716,11 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
+  vulkan.CheckBdaPageTableMemory();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", 4096, {});
+  vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", 6144, {0, 2, 8, 9, 11});
+  vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", 6144, {0, 1});
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

@@ -99,6 +99,8 @@ static std::atomic_uint32_t             g_unresolved_stub_call_log_count {0};
 static std::vector<uint64_t>            g_unresolved_stub_thunk_pages;
 static uint64_t                         g_unresolved_stub_thunk_offset = 0;
 static constexpr uint64_t               UNRESOLVED_STUB_PAGE_SIZE      = 4096;
+// Where the game's libc.prx was expected; empty once it is loaded.
+static std::string g_missing_libc_path;
 
 static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id);
 
@@ -181,6 +183,17 @@ static KYTY_SYSV_ABI uint64_t UnresolvedImportStub(uint64_t record_id) {
 			printf("Unresolved import stub called: <bad-record>\n");
 			LOGF("Unresolved import stub called [%u]: record_id=%" PRIu64 " symbol=<bad-record>\n",
 			     log_index, record_id);
+		}
+	}
+	// Returning 0 from libc hands the game null allocations and leaves its static objects
+	// unconstructed, so it would fault later at an address that hides the cause.
+	if (!g_missing_libc_path.empty() && record_id < g_stubbed_imports.size()) {
+		const auto& record = g_stubbed_imports[record_id];
+		if (record.name.ends_with("[libc][libc][Func]")) {
+			EXIT("The game dump is incomplete: %s is missing.\n"
+			     "%s called %s, which only that file provides. Copy the sce_module folder from the "
+			     "same version of the game, or dump the game again.\n",
+			     g_missing_libc_path, record.program, record.name);
 		}
 	}
 	return 0;
@@ -1291,6 +1304,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	// The runtime automatically loads libc; other PRXs are requested by the application.
 	const auto libc_path = Libs::LibKernel::FileSystem::GetRealFilename("/app0/sce_module/libc.prx");
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
+	g_missing_libc_path  = libc == nullptr ? Common::PathToString(libc_path) : std::string {};
 	RelocateAll();
 
 	if (!game_patch.empty()) {

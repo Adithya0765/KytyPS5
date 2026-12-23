@@ -125,6 +125,7 @@ void BufferCache::ChangeRegister(BufferId id) {
 		for (uint64_t i = 0; i < size_pages; ++i) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
 		}
+		m_bda_pagetable_buffer.CommitSparse(table_offset, size_pages * sizeof(vk::DeviceAddress));
 		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
 		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
@@ -229,7 +230,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
                          PageManager& page_manager, TextureCache& texture_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_fault_manager(graphics, scheduler, *this),
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
-      m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
+      m_bda_pagetable_buffer(graphics, scheduler, MemoryUsage::Sparse, 0, AllFlags,
                              BDA_PAGETABLE_SIZE),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 512 * MiB),
@@ -243,7 +244,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	                     "BDA Page Table Buffer");
 	m_scheduler.BeginCommand();
 	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
-		buffer->Fill(0, buffer->Size(), 0);
+		if (!buffer->IsSparse()) {
+			buffer->Fill(0, buffer->Size(), 0);
+		}
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -434,6 +437,35 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
                                std::span<vk::BufferCopy> copies, uint64_t total_size) {
 	if (copies.empty()) {
+		return;
+	}
+	if (const auto ring = m_staging_buffer.Size(); total_size > ring) {
+		std::vector<BufferUpload>   batch_uploads;
+		std::vector<vk::BufferCopy> batch_copies;
+		uint64_t                    batch_size = 0;
+		size_t                      first      = 0;
+		for (const auto& upload: uploads) {
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				for (uint64_t done = 0; done < copy.size;) {
+					const auto piece = std::min(copy.size - done, ring - batch_size);
+					if (batch_uploads.empty() || batch_uploads.back().buffer != upload.buffer) {
+						batch_uploads.push_back({upload.buffer, 0});
+					}
+					batch_copies.emplace_back(batch_size, copy.dstOffset + done, piece);
+					batch_uploads.back().end = batch_copies.size();
+					batch_size += piece;
+					done += piece;
+					if (batch_size == ring) {
+						UploadCopies(batch_uploads, batch_copies, batch_size);
+						batch_uploads.clear();
+						batch_copies.clear();
+						batch_size = 0;
+					}
+				}
+			}
+			first = upload.end;
+		}
+		UploadCopies(batch_uploads, batch_copies, batch_size);
 		return;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);

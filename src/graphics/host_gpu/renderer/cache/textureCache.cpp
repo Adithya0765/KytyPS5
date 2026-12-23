@@ -150,6 +150,8 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
 		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
 	}
+	m_initial_pressure_gc_memory = m_pressure_gc_memory;
+	m_initial_critical_gc_memory = m_critical_gc_memory;
 }
 
 TextureCache::~TextureCache() {
@@ -1356,6 +1358,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				block_alias = true;
 			}
 		}
+		for (const auto id: candidates) {
+			const auto& image = m_slot_images[id];
+			if (id != result && image.IsGpuModified() && !image.binding.is_target &&
+			    !image.binding.shader_write && image.info.SharesMips(desc.info)) {
+				BcAlias::Resolve(*this, id, result);
+			}
+		}
 		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
 
 		int32_t view_mip   = -1;
@@ -1383,7 +1392,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+					       image->info.extent != desc.info.extent &&
+					       !image->info.SharesMips(desc.info);
 			    })) {
 				return {};
 			}
@@ -1602,6 +1612,20 @@ void TextureCache::MarkGpuWritten(ImageId id) {
 void TextureCache::CommitGpuWrite(Image& image) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
+	}
+	if (!image.IsGpuModified()) {
+		Common::SmallVector<ImageId, 8> shared;
+		ForEachImageInRegion(image.info.data.address, image.info.data.size,
+		                     [&](ImageId id, Image& other) {
+			                     if (!other.IsGpuModified() && other.info.SharesMips(image.info)) {
+				                     shared.push_back(id);
+			                     }
+		                     });
+		for (const auto id: shared) {
+			auto& binding = m_slot_images[id].binding;
+			binding.needs_rebind |= binding.is_bound || binding.is_target;
+			FreeImage(id);
+		}
 	}
 	image.ClearBufferModified();
 	image.RefreshComplete();
@@ -2142,6 +2166,15 @@ void TextureCache::RunGarbageCollector() {
 	const uint64_t   tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+		// The startup thresholds never go below 1.5 and 3 GiB, which on a 4 GB GPU is at or
+		// above the whole budget: the aggressive pass would only start after allocations fail.
+		// The budget also moves at run time with other processes, so keep both thresholds
+		// within the current one.
+		const auto         budget = m_graphics.GetTotalMemoryBudget();
+		constexpr uint64_t step   = 512ull * 1024 * 1024;
+		m_critical_gc_memory      = std::min(m_initial_critical_gc_memory, budget);
+		m_pressure_gc_memory =
+		    std::min(m_initial_pressure_gc_memory, budget > 2 * step ? budget - step : budget / 2);
 	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
