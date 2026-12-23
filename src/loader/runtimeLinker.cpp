@@ -1304,7 +1304,7 @@ void RuntimeLinker::Execute(const std::filesystem::path& game_patch) {
 	// The runtime automatically loads libc; other PRXs are requested by the application.
 	const auto libc_path = Libs::LibKernel::FileSystem::GetRealFilename("/app0/sce_module/libc.prx");
 	auto* libc = Common::File::IsFileExisting(libc_path) ? LoadProgram(libc_path) : nullptr;
-	g_missing_libc_path = libc == nullptr ? Common::PathToString(libc_path) : std::string {};
+	g_missing_libc_path  = libc == nullptr ? Common::PathToString(libc_path) : std::string {};
 	RelocateAll();
 
 	if (!game_patch.empty()) {
